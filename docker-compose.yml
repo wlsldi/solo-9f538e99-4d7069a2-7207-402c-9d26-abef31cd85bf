@@ -1,0 +1,39 @@
+# 双分片 top-p 采样演练：协调端 + 两个分片进程。
+# 用法：docker compose up --build，然后打开 http://127.0.0.1:5000
+# 换词表参数组：WEIGHT_SET=head90 docker compose up --build
+# 停/启分片（真实进程级）：docker compose stop shard-a / docker compose start shard-a
+# 也可在网页上用“停止/恢复分片”按钮（分片内模拟，/api 返回 503）。
+services:
+  shard-a:
+    build: ./app/shard
+    environment:
+      SHARD_INDEX: "0"
+      WEIGHT_SET: ${WEIGHT_SET:-uniform}
+      PARAM_DIR: /params
+      PORT: "5000"
+    volumes:
+      - ./app/shard/params:/params:ro   # 分片参数可替换：改文件后 restart 或调 /admin/load
+    ports:
+      - "5001:5000"
+  shard-b:
+    build: ./app/shard
+    environment:
+      SHARD_INDEX: "1"
+      WEIGHT_SET: ${WEIGHT_SET:-uniform}
+      PARAM_DIR: /params
+      PORT: "5000"
+    volumes:
+      - ./app/shard/params:/params:ro
+    ports:
+      - "5002:5000"
+  coordinator:
+    build: ./app/coordinator
+    environment:
+      SHARD_A_URL: http://shard-a:5000
+      SHARD_B_URL: http://shard-b:5000
+      PORT: "5000"
+    ports:
+      - "5000:5000"
+    depends_on:
+      - shard-a
+      - shard-b

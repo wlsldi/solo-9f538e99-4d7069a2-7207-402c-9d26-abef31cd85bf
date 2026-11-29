@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>双分片 top-p 采样演练</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { font-family: "SF Mono", "Cascadia Code", Consolas, "PingFang SC", "Microsoft YaHei", monospace;
+         margin: 0; background: #f4f5f7; color: #1f2328; font-size: 14px; }
+  header { background: #1f2328; color: #fff; padding: 12px 20px; }
+  header h1 { font-size: 17px; margin: 0; }
+  header p { margin: 4px 0 0; font-size: 12px; color: #aab; }
+  main { max-width: 1080px; margin: 16px auto; padding: 0 12px; display: grid; gap: 12px; }
+  section { background: #fff; border: 1px solid #d8dbe0; border-radius: 8px; padding: 12px 14px; }
+  h2 { font-size: 14px; margin: 0 0 10px; }
+  label { display: inline-block; margin: 4px 10px 4px 0; font-size: 13px; }
+  input, select { font: inherit; padding: 3px 6px; border: 1px solid #c4c9d1; border-radius: 5px; }
+  input[type=text]#prompt { width: 340px; }
+  input[type=number] { width: 110px; }
+  button { font: inherit; padding: 4px 12px; border: 1px solid #1f6feb; background: #1f6feb;
+           color: #fff; border-radius: 5px; cursor: pointer; margin: 2px 4px 2px 0; }
+  button.ghost { background: #fff; color: #1f6feb; }
+  button.warn { background: #fff; color: #b35900; border-color: #b35900; }
+  button:disabled { opacity: .5; cursor: default; }
+  .cards { display: flex; gap: 12px; flex-wrap: wrap; }
+  .card { flex: 1; min-width: 240px; border: 1px solid #d8dbe0; border-radius: 8px; padding: 10px 12px; }
+  .card h3 { margin: 0 0 6px; font-size: 13px; }
+  .ok { color: #1a7f37; } .bad { color: #cf222e; } .muted { color: #6e7781; }
+  #seq { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+  .tok { border: 1px solid #c4c9d1; border-radius: 5px; padding: 2px 6px; background: #eef1f4; }
+  .tok.gen { background: #dafbe1; border-color: #4ac26b; }
+  .tok small { color: #6e7781; margin-right: 3px; }
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+  th, td { border: 1px solid #e1e4e8; padding: 4px 6px; text-align: left; vertical-align: top; }
+  th { background: #f0f2f5; }
+  .err { color: #cf222e; white-space: pre-wrap; word-break: break-all; }
+  .msg { color: #57606a; }
+</style>
+</head>
+<body>
+<header>
+  <h1>双分片 top-p 采样演练</h1>
+  <p>词表分两片，采样端只经进程间消息取权重；序列与同种子整表抽样一致；按次统计消息正文字节，失败不超额。</p>
+</header>
+<main>
+  <section>
+    <h2>配置</h2>
+    <div>
+      <label>提示词号（≤16 个，逗号/空格分隔）<br>
+        <input type="text" id="prompt" placeholder="例如 3 1 4 1 5 9 2 6"></label>
+      <label>随机种子<br><input type="number" id="seed" min="0" value="1234"></label>
+      <label>top-p<br><input type="number" id="p" min="0.01" max="1" step="0.01" value="0.9"></label>
+      <label>单次尝试通信额度（字节）<br><input type="number" id="budget" min="1" step="1" value="1024"></label>
+    </div>
+    <div style="margin-top:6px">
+      <button id="applyCfg">应用配置</button>
+      <button id="resetSeq" class="ghost">重置序列</button>
+      <span class="muted">改提示词/种子/top-p 会重置已确认序列；只调额度不影响。</span>
+    </div>
+    <div style="margin-top:6px">
+      <label>词表参数组
+        <select id="wset"></select>
+      </label>
+      <button id="applySet" class="ghost">切换参数组</button>
+      <span class="muted">uniform=等权；head90=权重互异、头词九成。切换后序列重置。</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>分片（可停/启）</h2>
+    <div class="cards" id="shardCards"></div>
+  </section>
+
+  <section>
+    <h2>逐词续写</h2>
+    <button id="step1">续写一词</button>
+    <button id="step5" class="ghost">续写 5 词</button>
+    <button id="resend" class="warn">重发最后确认步</button>
+    <span class="muted">重发已确认的一步应原样返回词号、零字节。</span>
+    <div id="seq"></div>
+  </section>
+
+  <section>
+    <h2>尝试日志（每次尝试实际收发的消息正文字节数）</h2>
+    <table>
+      <thead><tr><th>步</th><th>结果</th><th>正文字节(实/额)</th><th>消息明细</th><th>错误</th></tr></thead>
+      <tbody id="attempts"></tbody>
+    </table>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let state = null;
+
+async function api(path, body) {
+  const opt = body === undefined ? {} :
+    {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  return await r.json();
+}
+
+async function refresh() {
+  state = await api('/api/state');
+  render();
+}
+
+function render() {
+  const c = state.config;
+  if (document.activeElement !== $('prompt')) $('prompt').value = c.prompt.join(' ');
+  if (document.activeElement !== $('seed')) $('seed').value = c.seed;
+  if (document.activeElement !== $('p')) $('p').value = c.p;
+  if (document.activeElement !== $('budget')) $('budget').value = c.budget;
+  const sel = $('wset');
+  if (!sel.options.length) c.weight_sets.forEach(s => sel.add(new Option(s, s)));
+  if (state.weight_set) sel.value = state.weight_set;
+
+  $('shardCards').innerHTML = state.shards.map(h => {
+    const up = h.ok && !h.suspended;
+    const lines = h.ok
+      ? `区间 [${h.start}, ${h.end})　词表 ${h.vocab}<br>参数组 ${h.set}　<span class="muted">${h.source}</span><br>` +
+        `状态 <span class="${up ? 'ok' : 'bad'}">${up ? '运行中' : '已挂起(/api 503)'}</span>`
+      : `状态 <span class="bad">不可达</span><br><span class="err">${h.error || ''}</span>`;
+    const btn = h.ok
+      ? (h.suspended
+          ? `<button onclick="shardAct('${h.name}','resume')">恢复分片</button>`
+          : `<button class="warn" onclick="shardAct('${h.name}','suspend')">停止分片</button>`)
+      : '';
+    return `<div class="card"><h3>分片 ${h.name}</h3>${lines}<div style="margin-top:6px">${btn}</div></div>`;
+  }).join('');
+
+  const seq = c.prompt.map((t, i) =>
+    `<span class="tok"><small>p${i}</small>${t}</span>`).join('') +
+    state.confirmed.map((t, i) =>
+    `<span class="tok gen"><small>#${i}</small>${t}</span>`).join('');
+  $('seq').innerHTML = seq || '<span class="muted">（空）</span>';
+  $('resend').disabled = state.confirmed.length === 0;
+
+  $('attempts').innerHTML = state.attempts.slice().reverse().map(a => {
+    const res = a.ok ? (a.cached ? `词号 ${a.token}（缓存重发）` : `词号 ${a.token}`) : '失败';
+    const msgs = (a.messages || []).map(m =>
+      `${m.shard}:${m.op} 发${m.req}B/收${m.resp}B`).join('<br>');
+    const err = a.error ? `${a.error.kind}: ${a.error.detail}` : '';
+    return `<tr><td>#${a.step}</td><td>${res}</td><td>${a.bytes} / ${a.budget}</td>` +
+           `<td class="msg">${msgs}</td><td class="err">${err}</td></tr>`;
+  }).join('');
+}
+
+async function applyCfg() {
+  const r = await api('/api/config', {
+    prompt: $('prompt').value, seed: +$('seed').value,
+    p: +$('p').value, budget: +$('budget').value});
+  if (!r.ok) alert('配置失败: ' + (r.error || ''));
+  await refresh();
+}
+
+async function stepOnce() {
+  const r = await api('/api/step', {});
+  if (!r.ok) console.log('attempt failed', r.attempt && r.attempt.error);
+  await refresh();
+  return r.ok;
+}
+
+async function shardAct(name, action) {
+  await api(`/api/shard/${name}/${action}`, {});
+  await refresh();
+}
+
+$('applyCfg').onclick = applyCfg;
+$('resetSeq').onclick = async () => { await api('/api/reset', {}); await refresh(); };
+$('step1').onclick = stepOnce;
+$('step5').onclick = async () => { for (let i = 0; i < 5; i++) await stepOnce(); };
+$('resend').onclick = async () => {
+  if (!state.confirmed.length) return;
+  await api('/api/step', {index: state.confirmed.length - 1});
+  await refresh();
+};
+$('applySet').onclick = async () => {
+  const r = await api('/api/weightset', {set: $('wset').value});
+  if (!r.ok) alert('切换失败: ' + JSON.stringify(r.results || r.error));
+  await refresh();
+};
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
