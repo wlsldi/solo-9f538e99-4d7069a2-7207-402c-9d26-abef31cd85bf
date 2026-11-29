@@ -9,27 +9,50 @@
 ```
 浏览器 ──► 协调端 coordinator (Flask, :5000)  演练页 + 采样器
              │  只收发进程间消息，不读分片参数文件
-             ├──► 分片 A shard (Flask, :5001)  词号 [0,2048)
-             └──► 分片 B shard (Flask, :5002)  词号 [2048,4096)
+             ├──► 分片 A shard (Flask, :5001)  词号 [0,2048)，落盘已同步前缀
+             └──► 分片 B shard (Flask, :5002)  词号 [2048,4096)，落盘已同步前缀
 ```
 
 - 每个分片进程加载一份**可替换**的分片参数（`app/shard/params/*.json`），
   按**已确认前缀**计算一段连续词号的正整数权重（`kind:"table"` +
   可选 `prefix_boost`：前缀中每出现一次该词权重加 boost）。
 - 协调端保存会话：提示词（≤16 个词号）、种子、top-p、单次尝试通信额度、
-  已确认词号、抽样进度（NumPy RNG 状态）。
+  已确认词号、抽样进度（NumPy RNG）、序列纪元 `epoch` 与每分片同步水位。
+- 分片把已同步前缀**原子落盘**到 `STATE_DIR/prefix_state.json`，重启进程后
+  自动恢复，不逐词重读历史（docker compose 用命名卷保留该目录）。
 
-## 单步采样协议（与整表抽样一致的要点）
+## 增量前缀同步协议（不再每步重发整段前缀）
+
+旧实现每个请求都带整段前缀，续写几百词后单步请求体线性膨胀，很快耗尽
+额度。现在前缀与采样分离，严格按以下纪律同步：
+
+1. **首次全量（full）**：新序列（新 `epoch`）第一步，向每片发一条
+   `POST /api/sync {"mode":"full","epoch":E,"prefix":[提示词]}`，这是唯一
+   允许发送多词前缀的场合。
+2. **此后每片每步至多一个新词号（incr）**：
+   `{"mode":"incr","epoch":E,"pos":i,"token":t}`，只带位置与一个词号，
+   绝不重发任何旧前缀。
+3. **同步计入单步额度**：sync 与 top/pick 一样按实际正文字节计量。
+4. **查权重档与取词基于同一已确认前缀**：`/api/top`、`/api/pick` 请求体
+   不再带前缀，只带 `{epoch, length}` 核对；分片始终用同一份落盘前缀算权重，
+   `epoch/length` 不符即 409。
+5. **幂等不重复加权**：同位置同词号的 incr 重放是 no-op（长度不变、权重
+   不加第二次）；同位置换词号或跳位置（缺口）一律 409。
+6. **重启恢复**：分片重启后从状态文件恢复 `{epoch, prefix}`；协调端水位
+   已匹配时该片**零 sync** 直接作答，落后恰好一个词号时只补一条小 incr，
+   同 epoch 差距超过一个词号则报 `prefix_gap`，绝不逐词重读历史。
+
+## 单步 top-p 采样（与整表抽样一致的要点）
 
 排序规则：权重降序、同权按词号升序；取累计权重首次达到总权重 p 倍的
-前缀，再按保留权重抽样。分两步走消息：
+前缀，再按保留权重抽样。每个同步好的步走两类消息：
 
-1. `POST /api/top {prefix, limit, maxw?}` → `{start,end,total,entries,next}`：
+1. `POST /api/top {epoch,length,limit,maxw?}` → `{start,end,total,entries,next,...}`：
    分页拉取去重后的 `[权重,个数]` 条目（权重降序），直到合并条目能定出
    全局截断权重 `w*`（累计首次 ≥ p·总权重，且各分片未取条目权重均 < w*）。
    首页 `limit=1`：等权与头词九成两组样例一页即可定界。
 2. 协调端算出保留权重总和 S，用会话 RNG 在 `[0,S)` 累计权重空间抽位置 x，
-   换算成（权重档, 档内词号名次），再 `POST /api/pick {prefix, w, rank}`
+   换算成（权重档, 档内词号名次），再 `POST /api/pick {epoch,length,w,rank}`
    由持有该名次的分片本地作答词号——整段权重表不出分片。
 
 一致性由测试保证：同一权重函数、同一排序/截断规则、同一 RNG
@@ -39,7 +62,9 @@
 
 - 每次尝试统计**实际收发的消息正文字节数**（请求体 + 响应体），
   发送前核额、按 `Content-Length` 读响应前核额，超额即失败且**不计超**。
-- 限额不足或分片中断：已确认词号与抽样进度照旧（RNG 状态先快照、失败回滚）。
+- 同步消息同样占用额度；稳态一步共 5 条小消息（2 sync + 2 top + 1 pick）。
+- 限额不足、前缀冲突或分片中断：RNG 先快照、失败回滚，已确认词号与抽样
+  进度照旧；分片已落盘的前缀更新保留，但同位置重试不重复加权。
 - 调高额度或恢复进程后，两个分片仍按同一已确认前缀续算。
 - 重发已确认的一步（`POST /api/step {"index": i}`，i 已确认）直接返回
   原词号，零通信。
@@ -51,49 +76,70 @@
 ```bash
 docker compose up --build          # 打开 http://127.0.0.1:5000
 WEIGHT_SET=head90 docker compose up --build   # 换参数组启动
-docker compose stop shard-a        # 真实进程级停分片（网页也可点“停止分片”模拟）
-docker compose start shard-a
+docker compose stop shard-a        # 真实进程级停分片（命名卷保留落盘前缀）
+docker compose start shard-a       # 重启后从 /state 恢复，不重读历史
 ```
 
 ### 本地（Python 3.11+，依赖见各 requirements.txt）
 
 ```bash
-SHARD_INDEX=0 WEIGHT_SET=uniform PORT=5001 python3 app/shard/app.py &
-SHARD_INDEX=1 WEIGHT_SET=uniform PORT=5002 python3 app/shard/app.py &
+STATE_DIR=/tmp/a SHARD_INDEX=0 WEIGHT_SET=uniform PORT=5001 python3 app/shard/app.py &
+STATE_DIR=/tmp/b SHARD_INDEX=1 WEIGHT_SET=uniform PORT=5002 python3 app/shard/app.py &
 PORT=5000 python3 app/coordinator/app.py    # http://127.0.0.1:5000
 ```
 
-## 两组 4096 词样例（`scripts/gen_params.py` 生成）
+## 三组 4096 词样例（`scripts/gen_params.py` 生成）
 
 | 参数组 | 权重 | 说明 |
 |---|---|---|
 | `uniform` | 全表等权（全 1） | p=0.9 时保留 3687 词 |
 | `head90` | 4096 个权重互异，词 0 占九成（9×10⁸ / 10⁹） | p=0.9 时只保留词 0 |
+| `boost` | 基础权重按词号 5 档循环（1..5），`prefix_boost=3` | 验证带前缀增益仍与整表逐词一致 |
 
 替换分片参数：改 `app/shard/params/*.json` 后重启分片，或
-`POST /admin/load {"set": 名}` / `{"path": 路径}` 热替换；网页上也可直接
-切换参数组（切换后序列重置）。
+`POST /admin/load {"set": 名}` / `{"path": 路径}` 热替换（热替换清空该片
+落盘前缀，协调端换组后以新 epoch 重新 full 同步）；网页上也可直接切换。
 
 ## 测试与实测
 
 ```bash
-python3 -m pytest app/tests -q     # 37 项
+python3 -m pytest app/tests -q     # 59 项
 ```
 
-覆盖：样例参数自检（互异/九成/等权）、分片 top/pick/前缀增益/挂起、
-分布式 vs 整表参照（2 组参数 × p∈{0.5,0.9,0.99,1.0} × 3 种子 × 8 步）、
-p=0.9 时两组均 **≤1 KiB 出词**（实测 16 个提示词号时 348–407 B/步）、
-限额不足后提额续算、分片停止/恢复续算、幂等重发、参数组切换。
+覆盖：样例参数自检、分片 sync/top/pick/前缀增益/落盘恢复/挂起、
+分布式 vs 整表参照（3 组参数 × p∈{0.5,0.9,0.99,1.0} × 3 种子 × 8 步）、
+**p=0.9、单步额度 1 KiB 下 uniform 与 head90 各续写满 256 词**、
+增量同步纪律（首次 full、稳态每片一条小 incr、同步计额）、
+限额不足后提额续算、incr 重放不重复加权、前缀缺口拒绝重读历史、
+真实进程级分片停/启恢复、幂等重发、reset 新 epoch、参数组切换。
 
-另做了真实进程级演练：杀掉分片进程 → 续写失败且状态照旧 → 重启进程 →
-两片按同一已确认前缀续算，序列与整表参照一致。
+实测（16 个提示词号、seed=42、p=0.9、budget=1024 B，本机真实 HTTP）：
+
+| 参数组 | 256 词结果 | 首步最大 | 稳态每步区间 |
+|---|---|---|---|
+| `uniform` | 256/256 成功 | 827 B | 768–784 B |
+| `head90` | 256/256 成功 | 861 B | 801–811 B |
+
+稳态 incr 同步请求体仅 59 B（只含 epoch/pos/token/mode），不含任何旧前缀；
+同步+查档+取词五步合计仍稳定低于 1 KiB。
+
+真实进程级演练（本机）：协调端持续运行，`kill -9` 分片 B → 续写报
+`shard_unavailable`、已确认词号与 RNG 进度照旧 → 用同一 `STATE_DIR` 重启
+分片 B → `/health` 显示从落盘恢复到原 epoch 与前缀长度 → 下一步在原 1 KiB
+额度内出词（B 仅补一条小 incr），后续 20 词全程不超额，整段序列与整表
+参照逐词一致。
 
 ## 余项 / 限制
 
 - 权重总和按 float64 比较（p·总权重），总和 ≤ 2⁵³ 时精确；更大权重需改
   分数比较（当前样例最大 10⁹，安全）。
-- 协调端为单会话演示（一把锁串行化），未做多会话/鉴权。
+- 协调端为单会话演示（一把锁串行化），未做多会话/鉴权；其会话状态在内存，
+  协调端自身重启不保留（分片侧前缀已落盘）。`epoch` 起点带毫秒时间戳，
+  避免协调端重启后与分片旧 epoch 撞号。
 - 分片数固定为 2；协议本身按分片 start 排序，可推广到多片。
-- 极端 top-p（如 head90 取 p≈1）需翻页拉取大量权重条目，须相应调大额
-  度——这正是额度机制的演示场景。
+- 极端 top-p（如 head90 取 p≈1）或多档位参数（如 boost）需翻页拉取较多
+  权重条目，单步可能超过 1 KiB，须相应调大额度——这正是额度机制的演示
+  场景；uniform/head90 在 p=0.9 下稳定满足 1 KiB。
+- 前缀指纹取 sha256 截断 12 hex（48 bit），配合 epoch/长度双重核对，
+  足以应对本演练规模的恢复校验，并为每条响应节省约 50 字节。
 - 分片进程用 Flask 开发服务器，足以演练；生产可换 gunicorn 等。

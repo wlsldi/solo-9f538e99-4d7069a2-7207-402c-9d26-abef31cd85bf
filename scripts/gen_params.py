@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""生成两组 4096 词样例的分片参数文件（每组切成两片，各 2048 词）。
+"""生成三组 4096 词样例的分片参数文件（每组切成两片，各 2048 词）。
 
 - uniform：全表等权（正整数权重 1）。
 - head90 ：全表权重互异，头词（词号 0）恰好占总权重的九成。
+- boost  ：基础权重按词号 5 档循环（1..5），prefix_boost=3：前缀中每出现
+           一次该词，权重 +3，用于验证带前缀增益时分布式与整表逐词一致。
 
-输出：app/shard/params/{uniform,head90}_{0,1}.json
+输出：app/shard/params/{uniform,head90,boost}_{0,1}.json
 """
 import json
 import os
@@ -34,7 +36,12 @@ def head90_table():
     return ws
 
 
-def write_set(name, table):
+def boost_table():
+    # 5 档循环的基础权重，确定性、可复现；增益单独走 prefix_boost 字段
+    return [(i % 5) + 1 for i in range(VOCAB)]
+
+
+def write_set(name, table, prefix_boost=0):
     for idx in range(2):
         start, end = idx * HALF, (idx + 1) * HALF
         data = {
@@ -43,16 +50,18 @@ def write_set(name, table):
             "start": start,
             "end": end,
             "kind": "table",
-            "prefix_boost": 0,
+            "prefix_boost": prefix_boost,
             "weights": table[start:end],
         }
         path = os.path.join(OUT_DIR, f"{name}_{idx}.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f)
-        print("wrote", path, f"([{start},{end}) sum={sum(table[start:end])})")
+        print("wrote", path, f"([{start},{end}) sum={sum(table[start:end])}"
+              f" boost={prefix_boost})")
 
 
 if __name__ == "__main__":
     os.makedirs(OUT_DIR, exist_ok=True)
     write_set("uniform", uniform_table())
     write_set("head90", head90_table())
+    write_set("boost", boost_table(), prefix_boost=3)

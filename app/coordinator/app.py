@@ -1,15 +1,17 @@
 """协调端演练页（Flask）。
 
-网页可填：至多 16 个提示词号、随机种子、top-p、单次尝试的通信额度；
-逐词续写；停/启任一分片；切换词表参数组。
+网页可填：至多 16 个提示词号、随机种子、top-p、单次尝试的通信额度、
+续写步数；逐词或批量续写；停/启任一分片；切换词表参数组。
 
-会话状态：已确认词号 + 抽样进度（RNG）。限额不足或分片中断时，两者照旧；
-调高额度或恢复进程后，两个分片仍按同一已确认前缀续算。重发已确认的
-一步直接返回原词号（幂等）。
+会话状态：已确认词号 + 抽样进度（RNG）+ 序列纪元 epoch + 每分片同步水位。
+前缀同步纪律：新 epoch 首次只全量同步提示词，此后每片每步至多增量同步一个
+新词号，不重发旧前缀；同步消息计入单步额度。限额不足、前缀冲突或分片中断
+时，已确认词号与抽样进度照旧；重发已确认的一步直接返回原词号（零通信）。
 """
 import collections
 import os
 import threading
+import time
 
 import numpy as np
 import requests
@@ -19,7 +21,7 @@ from sampler import AttemptError, ShardClient, distributed_step
 
 MAX_PROMPT = 16
 DEFAULT_VOCAB = 4096
-WEIGHT_SETS = ["uniform", "head90"]
+WEIGHT_SETS = ["uniform", "head90", "boost"]
 
 
 def create_app(shard_a_url=None, shard_b_url=None):
@@ -33,6 +35,7 @@ def create_app(shard_a_url=None, shard_b_url=None):
     ]
 
     lock = threading.Lock()
+    # epoch 起点带时间戳：即使协调端自身重启，也不会与分片落盘的旧 epoch 撞号
     session = {
         "prompt": [],
         "seed": 1234,
@@ -40,12 +43,18 @@ def create_app(shard_a_url=None, shard_b_url=None):
         "budget": 1024,
         "confirmed": [],
         "rng": np.random.default_rng(1234),
-        "attempts": collections.deque(maxlen=100),
+        "epoch": int(time.time() * 1000),
+        "watermarks": {c: None for c in clients},  # 每分片 {epoch, prefix_len}
+        "attempts": collections.deque(maxlen=200),
     }
 
     def reset_sequence():
+        # 新序列：纪元 +1 并清空各片同步水位；分片收到新 epoch 的 full 同步后
+        # 整体替换落盘前缀，按新序列计权
+        session["epoch"] += 1
         session["confirmed"] = []
         session["rng"] = np.random.default_rng(session["seed"])
+        session["watermarks"] = {c: None for c in clients}
 
     def shard_health(client):
         try:
@@ -69,8 +78,9 @@ def create_app(shard_a_url=None, shard_b_url=None):
                 "weight_sets": WEIGHT_SETS,
             },
             "weight_set": weight_set,
+            "epoch": session["epoch"],
             "confirmed": session["confirmed"],
-            "attempts": list(session["attempts"])[-30:],
+            "attempts": list(session["attempts"])[-50:],
             "shards": [dict(h, name=c.name) for h, c in zip(healths, clients)],
         }
 
@@ -115,7 +125,8 @@ def create_app(shard_a_url=None, shard_b_url=None):
                     raise ValueError("通信额度必须为正整数")
             except (TypeError, ValueError) as exc:
                 return jsonify({"ok": False, "error": str(exc)}), 400
-            # 提示词/种子/top-p 变化会重置已确认序列与抽样进度；只调额度不影响
+            # 提示词/种子/top-p 变化会重置已确认序列与抽样进度（新 epoch）；
+            # 只调额度不影响序列，也不触发任何同步
             if (new_prompt != session["prompt"] or new_seed != session["seed"]
                     or new_p != session["p"]):
                 session["prompt"] = new_prompt
@@ -145,7 +156,7 @@ def create_app(shard_a_url=None, shard_b_url=None):
                 return jsonify({"ok": False, "error": {
                     "kind": "bad_index",
                     "detail": f"只能逐步确认：当前已确认 {n} 步，请求第 {index} 步"}}), 409
-            if index < n:  # 重发已确认的一步：返回原词号，零通信
+            if index < n:  # 重发已确认的一步：返回原词号，零通信、零同步
                 token = session["confirmed"][index]
                 rec = {"step": index, "ok": True, "cached": True, "token": token,
                        "bytes": 0, "budget": session["budget"], "messages": [],
@@ -155,7 +166,9 @@ def create_app(shard_a_url=None, shard_b_url=None):
             prefix = session["prompt"] + session["confirmed"]
             try:
                 token, meter = distributed_step(
-                    clients, prefix, session["p"], session["budget"], session["rng"])
+                    clients, prefix, len(session["prompt"]),
+                    session["p"], session["budget"], session["rng"],
+                    session["epoch"], session["watermarks"])
             except AttemptError as exc:
                 rec = {"step": index, "ok": False, "cached": False, "token": None,
                        "bytes": exc.meter.used, "budget": exc.meter.budget,
@@ -164,6 +177,7 @@ def create_app(shard_a_url=None, shard_b_url=None):
                 session["attempts"].append(rec)
                 return jsonify({"ok": False, "attempt": rec})
             session["confirmed"].append(token)
+            # 同步水位由 sampler 在每条 sync 成功后按分片应答推进，这里不覆盖
             rec = {"step": index, "ok": True, "cached": False, "token": token,
                    "bytes": meter.used, "budget": meter.budget,
                    "messages": meter.messages, "error": None}
@@ -201,7 +215,8 @@ def create_app(shard_a_url=None, shard_b_url=None):
                 results.append({"shard": c.name, "error": str(exc)})
         if all(r.get("status") == 200 for r in results):
             with lock:
-                reset_sequence()  # 换参数组后已确认序列不再可比，重新开始
+                # 换参数组后序列重置（新 epoch）；分片侧 /admin/load 已清空落盘前缀
+                reset_sequence()
             return jsonify({"ok": True, "results": results, "state": state_view()})
         return jsonify({"ok": False, "results": results}), 502
 
